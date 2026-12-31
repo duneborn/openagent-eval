@@ -84,12 +84,16 @@ print(report.summary["metrics_summary"])
 | `url` | `str \| null` | `null` | Qdrant URL; `null` connects to `http://localhost:6333`. |
 | `api_key` | `str \| null` | `null` | For Qdrant Cloud. |
 | `prefer_grpc` | `bool` | `False` | Use gRPC transport. |
-| `distance` | `str \| null` | `Cosine` | Match the collection metric. Accepts `Cosine`, `Dot`, `Euclid` and `Manhattan` in any case. |
+| `distance` | `str \| null` | `null` | Optional collection metric (`Cosine`, `Dot`, `Euclid`, or `Manhattan`, case-insensitive). Auto-detected from Qdrant when omitted. |
 | `timeout` | `int` | `5` | Qdrant client request timeout in whole seconds; must be greater than zero. |
 
-Set `distance` to the metric of the existing collection. The retriever does
-not query the collection for it. An omitted or null setting defaults to
-`Cosine`. Unknown values such as `L2` cause a `ProviderError` at initialization.
+When `distance` is omitted or `null`, the retriever queries the collection
+metadata once on the first search and normalizes scores using the collection's
+actual metric. If access to collection metadata is denied (HTTP 401/403), it
+logs a warning and falls back to `Cosine`; connection or timeout errors raise
+`ProviderConnectionError` instead of mixing scales. If an explicit `distance`
+disagrees with the collection's metric, or if the collection uses named vectors,
+`ProviderError` is raised.
 
 The `timeout` setting controls the Qdrant client's request timeout, separately
 from OpenAgent Eval's per-item evaluation timeout. Increase it for slower
