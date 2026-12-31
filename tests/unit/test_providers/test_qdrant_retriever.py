@@ -131,3 +131,112 @@ def test_factory_passes_timeout_setting() -> None:
         )
     assert isinstance(retriever, QdrantRetriever)
     assert client.call_args.kwargs["timeout"] == 30
+
+
+@pytest.mark.parametrize("distance", [Distance.EUCLID, Distance.MANHATTAN])
+def test_omitted_distance_detects_collection_metric(
+    distance: Distance, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    embedder = MockEmbedder(dimension=8)
+    client = qdrant_client.QdrantClient(location=":memory:")
+    client.create_collection(
+        collection_name="docs",
+        vectors_config=VectorParams(size=8, distance=distance),
+    )
+    texts = ["Paris is the capital of France.", "The Nile is a river."]
+    vectors = asyncio.run(embedder.embed(texts))
+    client.upsert(
+        collection_name="docs",
+        points=[
+            PointStruct(id=i, vector=vector, payload={"content": text})
+            for i, (text, vector) in enumerate(zip(texts, vectors, strict=True))
+        ],
+    )
+    monkeypatch.setattr(qdrant_client, "QdrantClient", lambda **kwargs: client)
+
+    adapter = QdrantRetriever(collection_name="docs", embedder=embedder)
+    docs = asyncio.run(adapter.retrieve("Paris is the capital of France.", k=2))
+    assert docs[0].content == "Paris is the capital of France."
+    assert docs[0].score == pytest.approx(1.0)
+    assert docs[0].score > docs[1].score
+
+
+def test_mismatched_distance_raises_provider_error_repeatedly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    embedder = MockEmbedder(dimension=8)
+    client = qdrant_client.QdrantClient(location=":memory:")
+    client.create_collection(
+        collection_name="docs",
+        vectors_config=VectorParams(size=8, distance=Distance.COSINE),
+    )
+    monkeypatch.setattr(qdrant_client, "QdrantClient", lambda **kwargs: client)
+
+    adapter = QdrantRetriever(
+        collection_name="docs", embedder=embedder, distance="Euclid"
+    )
+    with pytest.raises(ProviderError, match="does not match configured distance"):
+        asyncio.run(adapter.retrieve("Paris", k=1))
+    with pytest.raises(ProviderError, match="does not match configured distance"):
+        asyncio.run(adapter.retrieve("Paris", k=1))
+
+
+def test_collection_metric_is_cached_across_queries() -> None:
+    with patch.object(qdrant_client, "QdrantClient") as client_cls:
+        client = client_cls.return_value
+        client.get_collection.return_value.config.params.vectors = VectorParams(
+            size=8, distance=Distance.EUCLID
+        )
+        client.query_points.return_value.points = [
+            qdrant_client.models.ScoredPoint(id=1, version=1, score=1.0)
+        ]
+        adapter = QdrantRetriever(collection_name="docs", embedder=MockEmbedder())
+        first = asyncio.run(adapter.retrieve("q1", k=1))
+        second = asyncio.run(adapter.retrieve("q2", k=1))
+
+    assert first[0].score == pytest.approx(0.5)
+    assert second[0].score == pytest.approx(0.5)
+    client.get_collection.assert_called_once_with(collection_name="docs")
+
+
+def test_access_denied_metadata_falls_back_once() -> None:
+    with patch.object(qdrant_client, "QdrantClient") as client_cls:
+        client = client_cls.return_value
+        client.get_collection.side_effect = RuntimeError("403 forbidden")
+        client.query_points.return_value.points = [
+            qdrant_client.models.ScoredPoint(id=1, version=1, score=0.75)
+        ]
+        adapter = QdrantRetriever(collection_name="docs", embedder=MockEmbedder())
+        first = asyncio.run(adapter.retrieve("q1", k=1))
+        second = asyncio.run(adapter.retrieve("q2", k=1))
+
+    assert first[0].score == pytest.approx(0.75)
+    assert second[0].score == pytest.approx(0.75)
+    client.get_collection.assert_called_once_with(collection_name="docs")
+
+
+def test_timeout_reading_metadata_raises_connection_error() -> None:
+    from openagent_eval.exceptions.provider import ProviderConnectionError
+
+    with patch.object(qdrant_client, "QdrantClient") as client_cls:
+        client = client_cls.return_value
+        client.get_collection.side_effect = TimeoutError("timed out")
+        adapter = QdrantRetriever(collection_name="docs", embedder=MockEmbedder())
+        with pytest.raises(ProviderConnectionError, match="collection metadata"):
+            asyncio.run(adapter.retrieve("q1", k=1))
+
+
+def test_named_vector_collection_raises_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    embedder = MockEmbedder(dimension=8)
+    client = qdrant_client.QdrantClient(location=":memory:")
+    client.create_collection(
+        collection_name="named_docs",
+        vectors_config={"dense": VectorParams(size=8, distance=Distance.EUCLID)},
+    )
+    monkeypatch.setattr(qdrant_client, "QdrantClient", lambda **kwargs: client)
+
+    adapter = QdrantRetriever(collection_name="named_docs", embedder=embedder)
+    with pytest.raises(ProviderError, match="named vectors"):
+        asyncio.run(adapter.retrieve("Paris", k=1))
